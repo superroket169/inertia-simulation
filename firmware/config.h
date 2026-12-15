@@ -113,6 +113,12 @@
 #define AXIS1_IS_A_ADC 3 // A3
 #define AXIS1_IS_B_ADC 7 // A7, analog only
 
+// TODO: set to 1 once the encoders are mounted (issue #6).
+// 0: encoder pins, interrupts and ISRs are not set up, and Auto keeps the
+// motors off, since the loop would read position 0 forever and drive the
+// axis into its end stop.
+#define ENCODER_ENABLED 0
+
 // Encoders, not connected yet.
 // TODO: assignment depends on issue #6.
 //   D2 (INT0), D3 (INT1), A0, A1, plus I2C on A4 (SDA) / A5 (SCL)

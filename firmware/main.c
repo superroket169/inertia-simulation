@@ -15,6 +15,8 @@ _Static_assert(F_CPU / 64 / CONTROL_HZ - 1 <= 255, "CONTROL_HZ too low for Timer
 
 static volatile int32_t enc_count[AXIS_COUNT];
 
+#if ENCODER_ENABLED
+
 // x2 decoding: interrupt on every edge of channel A, channel B gives direction.
 // Channel A on PORTD (INT0/INT1), channel B on PORTC.
 // TODO: confirm sign on the rig (swap B wires or flip here).
@@ -46,6 +48,9 @@ static void encoder_init(void)
     EICRA = _BV(ISC00) | _BV(ISC10); // any edge
     EIMSK = _BV(INT0) | _BV(INT1);
 }
+#else
+#warning "ENCODER_ENABLED is 0: Auto keeps the motors off"
+#endif
 
 static int32_t encoder_read(uint8_t axis)
 {
@@ -192,7 +197,9 @@ int main(void)
 
     motor_init();
     motor_off_all();
+#if ENCODER_ENABLED
     encoder_init();
+#endif
     uart_init();
     tick_init();
     panel_init();
@@ -224,7 +231,7 @@ int main(void)
         bool powered = driver_powered();
 
         for (uint8_t i = 0; i < AXIS_COUNT; i++) {
-            if (!powered || !axis_is_auto(i)) {
+            if (!ENCODER_ENABLED || !powered || !axis_is_auto(i)) {
                 state[i] = AXIS_DISABLED;
                 motor_set(i, 0);
                 continue;
