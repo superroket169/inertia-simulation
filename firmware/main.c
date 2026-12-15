@@ -126,7 +126,8 @@ static uint16_t target_raw_read(uint8_t axis)
 //       when an axis faults. why: travel (overtravel) or lag (follow error).
 //
 // A line that does not fit in the TX buffer is dropped whole; the loop
-// never waits for TX.
+// never waits for TX. The S line is built in the idle time between ticks
+// (see Status), so it never delays a control tick.
 
 static uint8_t tx_dropped;
 
@@ -225,6 +226,61 @@ static void tx_line(Line *l)
 #else
     (void)l;
 #endif
+}
+
+// Snapshot for one S line. The control tick fills it in (cheap copies) and
+// sets field = 1; the idle loop then calls status_step, which appends one
+// field per call, so a pending tick waits for at most one or two numbers.
+typedef struct {
+    uint8_t field; // next field to append, 0 = no line pending
+    Line line;
+    char st[AXIS_COUNT];
+    char hoa[AXIS_COUNT];
+    bool pw;
+    bool rearm[AXIS_COUNT];
+    int32_t pos[AXIS_COUNT];
+    int32_t cmd[AXIS_COUNT];
+    uint16_t a, b;
+    uint16_t rx;
+    bool to;
+    uint16_t is[AXIS_COUNT * 2];
+    uint8_t load, ovr, drop;
+} Status;
+
+static void status_step(Status *st)
+{
+    Line *l = &st->line;
+    switch (st->field++) {
+    case 1:
+        line_str(l, "S st=");
+        line_char(l, st->st[0]);
+        line_char(l, ',');
+        line_char(l, st->st[1]);
+        break;
+    case 2:
+        line_str(l, " hoa=");
+        line_char(l, st->hoa[0]);
+        line_char(l, ',');
+        line_char(l, st->hoa[1]);
+        break;
+    case 3: line_kv(l, " pw=", st->pw); break;
+    case 4: line_pair(l, " rearm=", st->rearm[0], st->rearm[1]); break;
+    case 5: line_pair(l, " pos=", st->pos[0], st->pos[1]); break;
+    case 6: line_pair(l, " cmd=", st->cmd[0], st->cmd[1]); break;
+    case 7: line_kv(l, " a=", st->a); break;
+    case 8: line_kv(l, " b=", st->b); break;
+    case 9: line_kv(l, " rx=", st->rx); break;
+    case 10: line_kv(l, " to=", st->to); break;
+    case 11: line_pair(l, " is=", st->is[0], st->is[1]); break;
+    case 12: line_pair(l, ",", st->is[2], st->is[3]); break;
+    case 13: line_kv(l, " load=", st->load); break;
+    case 14: line_kv(l, " ovr=", st->ovr); break;
+    case 15: line_kv(l, " drop=", st->drop); break;
+    default:
+        tx_line(l);
+        st->field = 0;
+        break;
+    }
 }
 
 // 0..TARGET_RAW_MAX -> -AXIS_HALF_TRAVEL_COUNTS..+AXIS_HALF_TRAVEL_COUNTS
@@ -421,13 +477,16 @@ int main(void)
     uint16_t frame_age_ticks = 0;
     Pid pid[AXIS_COUNT];
 
+    Status status = {.field = 0};
     uint16_t status_ticks = 0;
     uint16_t status_frame_count = 0;
     uint8_t load_max = 0; // Timer2 counts
     uint8_t overruns = 0;
 
     for (;;) {
-        if (!tick) continue;
+        while (!tick) {
+            if (DEBUG_TX_ENABLED && status.field) status_step(&status);
+        }
         tick = false;
         wdt_reset();
         motor_sense_poll();
@@ -515,34 +574,31 @@ int main(void)
             }
         }
 
-        if (DEBUG_TX_ENABLED && ++status_ticks >= CONTROL_HZ / STATUS_HZ) {
+        // A line still being built (should not happen at STATUS_HZ) just
+        // delays this snapshot to the next tick.
+        if (DEBUG_TX_ENABLED && ++status_ticks >= CONTROL_HZ / STATUS_HZ && !status.field) {
             status_ticks = 0;
             uint16_t frames = frame_count_read();
 
-            Line l = {.len = 0};
-            line_str(&l, "S st=");
-            line_char(&l, state_char[state[0]]);
-            line_char(&l, ',');
-            line_char(&l, state_char[state[1]]);
-            line_str(&l, " hoa=");
-            line_char(&l, axis_selector(0));
-            line_char(&l, ',');
-            line_char(&l, axis_selector(1));
-            line_kv(&l, " pw=", powered);
-            line_pair(&l, " rearm=", rearm_needed[0], rearm_needed[1]);
-            line_pair(&l, " pos=", encoder_read(0), encoder_read(1));
-            line_pair(&l, " cmd=", state[0] == AXIS_RUNNING ? FROM_FRAC(target_cmd[0]) : 0,
-                      state[1] == AXIS_RUNNING ? FROM_FRAC(target_cmd[1]) : 0);
-            line_kv(&l, " a=", target_raw_read(0));
-            line_kv(&l, " b=", target_raw_read(1));
-            line_kv(&l, " rx=", (uint16_t)(frames - status_frame_count));
-            line_kv(&l, " to=", timed_out);
-            line_pair(&l, " is=", motor_sense_read(0, 0), motor_sense_read(0, 1));
-            line_pair(&l, ",", motor_sense_read(1, 0), motor_sense_read(1, 1));
-            line_kv(&l, " load=", (uint16_t)load_max * 100 / (OCR2A + 1));
-            line_kv(&l, " ovr=", overruns);
-            line_kv(&l, " drop=", tx_dropped);
-            tx_line(&l);
+            for (uint8_t i = 0; i < AXIS_COUNT; i++) {
+                status.st[i] = state_char[state[i]];
+                status.hoa[i] = axis_selector(i);
+                status.rearm[i] = rearm_needed[i];
+                status.pos[i] = encoder_read(i);
+                status.cmd[i] = state[i] == AXIS_RUNNING ? FROM_FRAC(target_cmd[i]) : 0;
+                status.is[i * 2] = motor_sense_read(i, 0);
+                status.is[i * 2 + 1] = motor_sense_read(i, 1);
+            }
+            status.pw = powered;
+            status.a = target_raw_read(0);
+            status.b = target_raw_read(1);
+            status.rx = frames - status_frame_count;
+            status.to = timed_out;
+            status.load = (uint16_t)load_max * 100 / (OCR2A + 1);
+            status.ovr = overruns;
+            status.drop = tx_dropped;
+            status.line.len = 0;
+            status.field = 1;
 
             status_frame_count = frames;
             load_max = 0;
