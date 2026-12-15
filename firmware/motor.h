@@ -15,4 +15,12 @@ void motor_set(uint8_t axis, int16_t duty);
 // Both PWM inputs 0 on all axes.
 void motor_off_all(void);
 
+// Current sense (BTS7960 R_IS/L_IS). One ADC channel per call, round robin,
+// never waits for a conversion: call once per control tick. With 4 channels
+// each value is at most 4 ticks old.
+void motor_sense_poll(void);
+
+// Last raw ADC value (0..1023) of side 0 (a) or 1 (b) of the axis.
+uint16_t motor_sense_read(uint8_t axis, uint8_t side);
+
 #endif

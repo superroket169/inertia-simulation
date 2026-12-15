@@ -22,6 +22,15 @@
 // No valid frame for this long -> stop following new targets.
 #define SERIAL_TIMEOUT_MS 100
 
+// ---- Debug output (TX) ----
+
+// 1: text lines on the serial TX line (boot, status, faults), see the
+// "Debug output" comment in main.c. 0: TX is not set up at all.
+#define DEBUG_TX_ENABLED 1
+
+// Status lines per second.
+#define STATUS_HZ 10
+
 // ---- Control loop ----
 
 #define CONTROL_HZ 1000L

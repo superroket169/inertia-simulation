@@ -69,6 +69,7 @@ static void encoder_zero(uint8_t axis)
 
 static volatile uint16_t target_raw[AXIS_COUNT];
 static volatile bool frame_received;
+static volatile uint16_t frame_count; // wraps, only differences are used
 
 ISR(USART_RX_vect)
 {
@@ -77,6 +78,7 @@ ISR(USART_RX_vect)
     if (smc3_feed(&parser, UDR0)) {
         target_raw[parser.axis] = parser.value;
         frame_received = true;
+        frame_count++;
     }
 }
 
@@ -84,8 +86,15 @@ static void uart_init(void)
 {
     UCSR0A = _BV(U2X0);
     UBRR0 = F_CPU / 8 / SERIAL_BAUD - 1;
-    UCSR0B = _BV(RXEN0) | _BV(RXCIE0);
+    UCSR0B = _BV(RXEN0) | _BV(RXCIE0) | (DEBUG_TX_ENABLED ? _BV(TXEN0) : 0);
     UCSR0C = _BV(UCSZ01) | _BV(UCSZ00); // 8N1
+}
+
+static uint16_t frame_count_read(void)
+{
+    uint16_t v;
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { v = frame_count; }
+    return v;
 }
 
 static uint16_t target_raw_read(uint8_t axis)
@@ -93,6 +102,129 @@ static uint16_t target_raw_read(uint8_t axis)
     uint16_t v;
     ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { v = target_raw[axis]; }
     return v;
+}
+
+// ---- Debug output (TX) ----
+//
+// Text lines: one letter, then " key=value" pairs, then '\n'.
+//   B wdt=0 enc=0
+//       once at boot. wdt=1: the previous run ended in a watchdog reset.
+//   S st=D,D hoa=A,O pw=1 rearm=1,0 pos=0,0 cmd=0,0 a=32767 b=32767
+//     rx=40 to=0 is=0,0,0,0 load=12 ovr=0 drop=0
+//       STATUS_HZ times a second, one line. Pairs are axis 0,1.
+//       st:    D disabled, H homing, R running, F fault
+//       hoa:   A auto, H hand, O off, ? both inputs active
+//       pw:    driver power present
+//       pos:   encoder counts, cmd: speed-limited target in counts
+//       a, b:  last raw SMC3 targets; rx: frames since the last S line
+//       to:    serial timeout, returning to center
+//       is:    raw current sense ADC, axis 0 a,b, axis 1 a,b
+//       load:  longest loop pass since the last S line, % of a tick
+//       ovr:   ticks missed since the last S line
+//       drop:  lines dropped because the TX buffer was full
+//   F ax=0 why=lag pos=.. cmd=..
+//       when an axis faults. why: travel (overtravel) or lag (follow error).
+//
+// A line that does not fit in the TX buffer is dropped whole; the loop
+// never waits for TX.
+
+static uint8_t tx_dropped;
+
+#if DEBUG_TX_ENABLED
+#define TX_BUF_SIZE 256 // uint8_t indices wrap on their own
+
+static volatile char tx_buf[TX_BUF_SIZE];
+static volatile uint8_t tx_head; // written only by main
+static volatile uint8_t tx_tail; // written only by the UDRE ISR
+
+ISR(USART_UDRE_vect)
+{
+    uint8_t tail = tx_tail;
+    if (tail == tx_head) {
+        UCSR0B &= ~_BV(UDRIE0);
+        return;
+    }
+    UDR0 = tx_buf[tail];
+    tx_tail = tail + 1;
+}
+#endif
+
+typedef struct {
+    char s[160];
+    uint8_t len;
+} Line;
+
+// Keeps the last byte free for the '\n' tx_line adds.
+static void line_char(Line *l, char c)
+{
+    if (l->len < sizeof l->s - 1) l->s[l->len++] = c;
+}
+
+static void line_str(Line *l, const char *str)
+{
+    while (*str) line_char(l, *str++);
+}
+
+// Subtracts powers of ten instead of dividing: a 32 bit division costs
+// ~40 us on the AVR, and a status line has ~25 numbers.
+static void line_i32(Line *l, int32_t v)
+{
+    static const uint32_t pow10[] = {
+        1000000000UL, 100000000UL, 10000000UL, 1000000UL, 100000UL,
+        10000UL, 1000UL, 100UL, 10UL, 1UL,
+    };
+
+    uint32_t u = (uint32_t)v;
+    if (v < 0) {
+        line_char(l, '-');
+        u = 0UL - u;
+    }
+
+    bool started = false;
+    for (uint8_t i = 0; i < sizeof pow10 / sizeof pow10[0]; i++) {
+        char digit = '0';
+        while (u >= pow10[i]) {
+            u -= pow10[i];
+            digit++;
+        }
+        if (digit != '0' || started || i == 9) {
+            line_char(l, digit);
+            started = true;
+        }
+    }
+}
+
+static void line_kv(Line *l, const char *key, int32_t v)
+{
+    line_str(l, key);
+    line_i32(l, v);
+}
+
+static void line_pair(Line *l, const char *key, int32_t a, int32_t b)
+{
+    line_kv(l, key, a);
+    line_char(l, ',');
+    line_i32(l, b);
+}
+
+static void tx_line(Line *l)
+{
+#if DEBUG_TX_ENABLED
+    l->s[l->len++] = '\n';
+
+    uint8_t head = tx_head;
+    uint8_t free = (uint8_t)(tx_tail - head - 1);
+    if (l->len > free) {
+        if (tx_dropped < UINT8_MAX) tx_dropped++;
+        return;
+    }
+    for (uint8_t i = 0; i < l->len; i++) tx_buf[head++] = l->s[i];
+    tx_head = head;
+
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { UCSR0B |= _BV(UDRIE0); }
+#else
+    (void)l;
+#endif
 }
 
 // 0..TARGET_RAW_MAX -> -AXIS_HALF_TRAVEL_COUNTS..+AXIS_HALF_TRAVEL_COUNTS
@@ -184,9 +316,9 @@ static void panel_init(void)
     DRIVER_POWER_PORT |= _BV(DRIVER_POWER_BIT);
 }
 
-// Auto and Hand both active is not a valid selector position, so it does
-// not count as Auto.
-static bool axis_is_auto(uint8_t axis)
+// 'A' auto, 'H' hand, 'O' off. Both inputs active is not a valid selector
+// position: '?', which counts as neither Auto nor Hand.
+static char axis_selector(uint8_t axis)
 {
     bool is_auto, is_hand;
     if (axis == 0) {
@@ -196,7 +328,10 @@ static bool axis_is_auto(uint8_t axis)
         is_auto = !(AXIS1_AUTO_PIN & _BV(AXIS1_AUTO_BIT));
         is_hand = !(AXIS1_HAND_PIN & _BV(AXIS1_HAND_BIT));
     }
-    return is_auto && !is_hand;
+    if (is_auto && is_hand) return '?';
+    if (is_auto) return 'A';
+    if (is_hand) return 'H';
+    return 'O';
 }
 
 static bool driver_powered(void)
@@ -217,7 +352,6 @@ static bool driver_powered(void)
 static uint32_t wdt_mark __attribute__((section(".noinit")));
 
 // True when the previous run ended in a watchdog reset.
-// TODO: report it over TX (issue #10).
 static bool boot_after_wdt;
 
 ISR(WDT_vect)
@@ -246,6 +380,9 @@ typedef enum {
     AXIS_FAULT,    // latched until the axis leaves Auto, also across e-stop
 } AxisState;
 
+// Indexed by AxisState, for the status line.
+static const char state_char[] = "DHRF";
+
 int main(void)
 {
     MCUSR = 0;
@@ -265,6 +402,13 @@ int main(void)
     watchdog_init();
     sei();
 
+    if (DEBUG_TX_ENABLED) {
+        Line l = {.len = 0};
+        line_kv(&l, "B wdt=", boot_after_wdt);
+        line_kv(&l, " enc=", ENCODER_ENABLED);
+        tx_line(&l);
+    }
+
     AxisState state[AXIS_COUNT] = {AXIS_DISABLED, AXIS_DISABLED};
     bool homed[AXIS_COUNT] = {false, false};
     // Set at boot and on power loss in Auto: the axis waits until the
@@ -277,10 +421,16 @@ int main(void)
     uint16_t frame_age_ticks = 0;
     Pid pid[AXIS_COUNT];
 
+    uint16_t status_ticks = 0;
+    uint16_t status_frame_count = 0;
+    uint8_t load_max = 0; // Timer2 counts
+    uint8_t overruns = 0;
+
     for (;;) {
         if (!tick) continue;
         tick = false;
         wdt_reset();
+        motor_sense_poll();
 
         if (frame_received) {
             frame_received = false;
@@ -294,7 +444,7 @@ int main(void)
         bool powered = driver_powered();
 
         for (uint8_t i = 0; i < AXIS_COUNT; i++) {
-            bool is_auto = axis_is_auto(i);
+            bool is_auto = axis_selector(i) == 'A';
             if (!is_auto) rearm_needed[i] = false;
             else if (!powered) rearm_needed[i] = true;
 
@@ -344,6 +494,14 @@ int main(void)
                 if (overtravel || lagging) {
                     state[i] = AXIS_FAULT;
                     motor_set(i, 0);
+                    if (DEBUG_TX_ENABLED) {
+                        Line l = {.len = 0};
+                        line_kv(&l, "F ax=", i);
+                        line_str(&l, overtravel ? " why=travel" : " why=lag");
+                        line_kv(&l, " pos=", pos);
+                        line_kv(&l, " cmd=", FROM_FRAC(target_cmd[i]));
+                        tx_line(&l);
+                    }
                     break;
                 }
 
@@ -355,6 +513,50 @@ int main(void)
                 motor_set(i, 0);
                 break;
             }
+        }
+
+        if (DEBUG_TX_ENABLED && ++status_ticks >= CONTROL_HZ / STATUS_HZ) {
+            status_ticks = 0;
+            uint16_t frames = frame_count_read();
+
+            Line l = {.len = 0};
+            line_str(&l, "S st=");
+            line_char(&l, state_char[state[0]]);
+            line_char(&l, ',');
+            line_char(&l, state_char[state[1]]);
+            line_str(&l, " hoa=");
+            line_char(&l, axis_selector(0));
+            line_char(&l, ',');
+            line_char(&l, axis_selector(1));
+            line_kv(&l, " pw=", powered);
+            line_pair(&l, " rearm=", rearm_needed[0], rearm_needed[1]);
+            line_pair(&l, " pos=", encoder_read(0), encoder_read(1));
+            line_pair(&l, " cmd=", state[0] == AXIS_RUNNING ? FROM_FRAC(target_cmd[0]) : 0,
+                      state[1] == AXIS_RUNNING ? FROM_FRAC(target_cmd[1]) : 0);
+            line_kv(&l, " a=", target_raw_read(0));
+            line_kv(&l, " b=", target_raw_read(1));
+            line_kv(&l, " rx=", (uint16_t)(frames - status_frame_count));
+            line_kv(&l, " to=", timed_out);
+            line_pair(&l, " is=", motor_sense_read(0, 0), motor_sense_read(0, 1));
+            line_pair(&l, ",", motor_sense_read(1, 0), motor_sense_read(1, 1));
+            line_kv(&l, " load=", (uint16_t)load_max * 100 / (OCR2A + 1));
+            line_kv(&l, " ovr=", overruns);
+            line_kv(&l, " drop=", tx_dropped);
+            tx_line(&l);
+
+            status_frame_count = frames;
+            load_max = 0;
+            overruns = 0;
+            tx_dropped = 0;
+        }
+
+        // Loop pass length. A tick already pending here means the pass took
+        // longer than one tick and the tick it covers is lost.
+        uint8_t t = TCNT2;
+        if (tick) {
+            if (overruns < UINT8_MAX) overruns++;
+        } else if (t > load_max) {
+            load_max = t;
         }
     }
 }

@@ -62,6 +62,22 @@ static void pwm_write(PwmChannel ch, uint8_t value)
     }
 }
 
+#define SENSE_COUNT (AXIS_COUNT * 2)
+
+// Index = axis * 2 + side.
+static const uint8_t sense_channel[SENSE_COUNT] = {
+    AXIS0_IS_A_ADC, AXIS0_IS_B_ADC, AXIS1_IS_A_ADC, AXIS1_IS_B_ADC,
+};
+
+static uint16_t sense_value[SENSE_COUNT];
+static uint8_t sense_index;
+
+static void sense_start(uint8_t index)
+{
+    ADMUX = _BV(REFS0) | sense_channel[index]; // AVcc reference
+    ADCSRA |= _BV(ADSC);
+}
+
 void motor_init(void)
 {
     // PORT low before DDR so the pins never glitch high.
@@ -80,6 +96,13 @@ void motor_init(void)
     TCCR0B = TIMER0_CS;
     TCCR1A = TIMER1_WGM_A;
     TCCR1B = TIMER1_WGM_B | TIMER1_CS;
+
+    // ADC clock 16 MHz / 128 = 125 kHz, one conversion ~104 us.
+    // Digital input off on A2/A3 (A6/A7 have none).
+    DIDR0 = _BV(ADC2D) | _BV(ADC3D);
+    ADCSRA = _BV(ADEN) | _BV(ADPS2) | _BV(ADPS1) | _BV(ADPS0);
+    sense_index = 0;
+    sense_start(sense_index);
 }
 
 void motor_set(uint8_t axis, int16_t duty)
@@ -98,6 +121,20 @@ void motor_set(uint8_t axis, int16_t duty)
         pwm_write(a, 0);
         pwm_write(b, (uint8_t)-duty);
     }
+}
+
+void motor_sense_poll(void)
+{
+    if (ADCSRA & _BV(ADSC)) return; // still converting
+
+    sense_value[sense_index] = ADC;
+    sense_index = (sense_index + 1) % SENSE_COUNT;
+    sense_start(sense_index);
+}
+
+uint16_t motor_sense_read(uint8_t axis, uint8_t side)
+{
+    return sense_value[axis * 2 + side];
 }
 
 void motor_off_all(void)
