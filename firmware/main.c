@@ -120,12 +120,22 @@ static void tick_init(void)
 
 // ---- PID ----
 
+// D acts on the measured position, not on the error. Mover targets arrive
+// slower than CONTROL_HZ, so the error steps on every frame and a D on the
+// error would spike each time. D on position only brakes motion.
 typedef struct {
     float integral;
-    int32_t prev_error;
+    int32_t prev_pos;
 } Pid;
 
-static int16_t pid_step(Pid *pid, int32_t error)
+// Call when the axis starts running, so the first D step sees no jump.
+static void pid_reset(Pid *pid, int32_t pos)
+{
+    pid->integral = 0.0f;
+    pid->prev_pos = pos;
+}
+
+static int16_t pid_step(Pid *pid, int32_t error, int32_t pos)
 {
     const float dt = 1.0f / CONTROL_HZ;
 
@@ -133,8 +143,8 @@ static int16_t pid_step(Pid *pid, int32_t error)
     if (pid->integral > PID_I_LIMIT) pid->integral = PID_I_LIMIT;
     if (pid->integral < -PID_I_LIMIT) pid->integral = -PID_I_LIMIT;
 
-    float derivative = (float)(error - pid->prev_error) / dt;
-    pid->prev_error = error;
+    float derivative = -(float)(pos - pid->prev_pos) / dt;
+    pid->prev_pos = pos;
 
     float out = PID_KP * error + PID_KI * pid->integral + PID_KD * derivative;
     if (out > MOTOR_DUTY_MAX) out = MOTOR_DUTY_MAX;
@@ -185,7 +195,7 @@ typedef enum {
     AXIS_DISABLED, // not in Auto or no driver power: PWM 0
     AXIS_HOMING,
     AXIS_RUNNING,
-    AXIS_FAULT,    // latched until the axis leaves Auto
+    AXIS_FAULT,    // latched until the axis leaves Auto, also across e-stop
 } AxisState;
 
 int main(void)
@@ -209,8 +219,12 @@ int main(void)
 
     AxisState state[AXIS_COUNT] = {AXIS_DISABLED, AXIS_DISABLED};
     bool homed[AXIS_COUNT] = {false, false};
+    // Set at boot and on power loss in Auto: the axis waits until the
+    // selector leaves Auto and comes back, so releasing the e-stop or
+    // powering up in Auto never starts motion by itself.
+    bool rearm_needed[AXIS_COUNT] = {true, true};
     uint16_t frame_age_ticks = 0;
-    Pid pid[AXIS_COUNT] = {0};
+    Pid pid[AXIS_COUNT];
 
     for (;;) {
         if (!tick) continue;
@@ -231,16 +245,24 @@ int main(void)
         bool powered = driver_powered();
 
         for (uint8_t i = 0; i < AXIS_COUNT; i++) {
-            if (!ENCODER_ENABLED || !powered || !axis_is_auto(i)) {
-                state[i] = AXIS_DISABLED;
+            bool is_auto = axis_is_auto(i);
+            if (!is_auto) rearm_needed[i] = false;
+            else if (!powered) rearm_needed[i] = true;
+
+            if (!ENCODER_ENABLED || !powered || !is_auto || rearm_needed[i]) {
+                if (!is_auto || state[i] != AXIS_FAULT) state[i] = AXIS_DISABLED;
                 motor_set(i, 0);
                 continue;
             }
 
             switch (state[i]) {
             case AXIS_DISABLED:
-                pid[i] = (Pid){0};
-                state[i] = homed[i] ? AXIS_RUNNING : AXIS_HOMING;
+                if (homed[i]) {
+                    pid_reset(&pid[i], encoder_read(i));
+                    state[i] = AXIS_RUNNING;
+                } else {
+                    state[i] = AXIS_HOMING;
+                }
                 break;
 
             case AXIS_HOMING:
@@ -249,6 +271,7 @@ int main(void)
                 //       at the first Auto is taken as center.
                 encoder_zero(i);
                 homed[i] = true;
+                pid_reset(&pid[i], 0);
                 state[i] = AXIS_RUNNING;
                 break;
 
@@ -267,7 +290,7 @@ int main(void)
                     break;
                 }
 
-                motor_set(i, pid_step(&pid[i], error));
+                motor_set(i, pid_step(&pid[i], error, pos));
                 break;
             }
 
