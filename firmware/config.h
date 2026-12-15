@@ -139,12 +139,10 @@
 #define AXIS1_HAND_DDR  DDRB
 #define AXIS1_HAND_BIT  PB0 // D8
 
-// Motor driver power present; the e-stop cuts it. Pull-up input.
-// TODO: confirm active low (0 = power present), as on the panel inputs.
-#define DRIVER_POWER_PIN  PINB
-#define DRIVER_POWER_PORT PORTB
-#define DRIVER_POWER_DDR  DDRB
-#define DRIVER_POWER_BIT  PB3 // D11
+// BTS7960 enable (R_EN/L_EN), shared by both drivers. Output, high = enabled.
+#define DRIVER_ENABLE_PORT PORTB
+#define DRIVER_ENABLE_DDR  DDRB
+#define DRIVER_ENABLE_BIT  PB3 // D11
 
 // BTS7960 PWM inputs. Which one is RPWM/LPWM decides the sign.
 // TODO: confirm the a/b = driver pin, 1/2 = motor reading of the pinout.

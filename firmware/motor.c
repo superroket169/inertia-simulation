@@ -78,8 +78,17 @@ static void sense_start(uint8_t index)
     ADCSRA |= _BV(ADSC);
 }
 
+void motor_driver_enable(bool on)
+{
+    if (on) DRIVER_ENABLE_PORT |= _BV(DRIVER_ENABLE_BIT);
+    else DRIVER_ENABLE_PORT &= ~_BV(DRIVER_ENABLE_BIT);
+}
+
 void motor_init(void)
 {
+    DRIVER_ENABLE_PORT &= ~_BV(DRIVER_ENABLE_BIT);
+    DRIVER_ENABLE_DDR |= _BV(DRIVER_ENABLE_BIT);
+
     // PORT low before DDR so the pins never glitch high.
     PORTD &= ~(_BV(PD5) | _BV(PD6));
     PORTB &= ~(_BV(PB1) | _BV(PB2));

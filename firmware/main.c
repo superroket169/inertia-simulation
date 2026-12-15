@@ -109,12 +109,12 @@ static uint16_t target_raw_read(uint8_t axis)
 // Text lines: one letter, then " key=value" pairs, then '\n'.
 //   B wdt=0 enc=0
 //       once at boot. wdt=1: the previous run ended in a watchdog reset.
-//   S st=D,D hoa=A,O pw=1 rearm=1,0 pos=0,0 cmd=0,0 a=32767 b=32767
+//   S st=D,D hoa=A,O en=1 rearm=1,0 pos=0,0 cmd=0,0 a=32767 b=32767
 //     rx=40 to=0 is=0,0,0,0 load=12 ovr=0 drop=0
 //       STATUS_HZ times a second, one line. Pairs are axis 0,1.
 //       st:    D disabled, H homing, R running, F fault
 //       hoa:   A auto, H hand, O off, ? both inputs active
-//       pw:    driver power present
+//       en:    driver enable output (D11)
 //       pos:   encoder counts, cmd: speed-limited target in counts
 //       a, b:  last raw SMC3 targets; rx: frames since the last S line
 //       to:    serial timeout, returning to center
@@ -236,7 +236,7 @@ typedef struct {
     Line line;
     char st[AXIS_COUNT];
     char hoa[AXIS_COUNT];
-    bool pw;
+    bool en;
     bool rearm[AXIS_COUNT];
     int32_t pos[AXIS_COUNT];
     int32_t cmd[AXIS_COUNT];
@@ -263,7 +263,7 @@ static void status_step(Status *st)
         line_char(l, ',');
         line_char(l, st->hoa[1]);
         break;
-    case 3: line_kv(l, " pw=", st->pw); break;
+    case 3: line_kv(l, " en=", st->en); break;
     case 4: line_pair(l, " rearm=", st->rearm[0], st->rearm[1]); break;
     case 5: line_pair(l, " pos=", st->pos[0], st->pos[1]); break;
     case 6: line_pair(l, " cmd=", st->cmd[0], st->cmd[1]); break;
@@ -367,9 +367,6 @@ static void panel_init(void)
     AXIS1_AUTO_PORT |= _BV(AXIS1_AUTO_BIT);
     AXIS1_HAND_DDR &= ~_BV(AXIS1_HAND_BIT);
     AXIS1_HAND_PORT |= _BV(AXIS1_HAND_BIT);
-
-    DRIVER_POWER_DDR &= ~_BV(DRIVER_POWER_BIT);
-    DRIVER_POWER_PORT |= _BV(DRIVER_POWER_BIT);
 }
 
 // 'A' auto, 'H' hand, 'O' off. Both inputs active is not a valid selector
@@ -390,17 +387,12 @@ static char axis_selector(uint8_t axis)
     return 'O';
 }
 
-static bool driver_powered(void)
-{
-    return !(DRIVER_POWER_PIN & _BV(DRIVER_POWER_BIT));
-}
-
 // ---- Watchdog ----
 
 // Optiboot 4.4 clears MCUSR and drops its value before jumping to the app,
 // so MCUSR cannot tell a watchdog reset. Instead the watchdog runs in
 // interrupt + reset mode: the first timeout (64 ms) runs WDT_vect, which
-// cuts the motors and leaves a mark in .noinit RAM; the next one resets.
+// cuts the motors (PWM and driver enable) and leaves a mark in .noinit RAM; the next one resets.
 // RAM survives that reset, so the mark is still there at boot. If the hang
 // had interrupts disabled, WDT_vect never runs and the reset has no mark.
 #define WDT_MARK 0x57A11ED5UL
@@ -413,6 +405,7 @@ static bool boot_after_wdt;
 ISR(WDT_vect)
 {
     motor_off_all();
+    motor_driver_enable(false);
     wdt_mark = WDT_MARK;
 }
 
@@ -533,9 +526,10 @@ int main(void)
 
     AxisState state[AXIS_COUNT] = {AXIS_DISABLED, AXIS_DISABLED};
     bool homed[AXIS_COUNT] = {false, false};
-    // Set at boot and on power loss in Auto: the axis waits until the
-    // selector leaves Auto and comes back, so releasing the e-stop or
-    // powering up in Auto never starts motion by itself.
+    // Set at boot: an axis whose selector is already in Auto waits until it
+    // leaves Auto and comes back, so powering up never starts motion.
+    // The Nano cannot see the e-stop (it acts on the enable line), so
+    // releasing the e-stop does not set this.
     bool rearm_needed[AXIS_COUNT] = {true, true};
     // Speed-limited target the PID follows, 1/256 counts. Starts at the
     // current position whenever the axis starts running.
@@ -566,14 +560,21 @@ int main(void)
 
         bool timed_out = frame_age_ticks > SERIAL_TIMEOUT_MS * CONTROL_HZ / 1000;
 
-        bool powered = driver_powered();
+        // Drivers enabled while any selector is in Auto or Hand, so Off on
+        // both cuts them in hardware. One enable for both drivers: a fault
+        // on one axis stops it with PWM 0, not here.
+        bool enable = false;
+        for (uint8_t i = 0; i < AXIS_COUNT; i++) {
+            char sel = axis_selector(i);
+            if (sel == 'A' || sel == 'H') enable = true;
+        }
+        motor_driver_enable(enable);
 
         for (uint8_t i = 0; i < AXIS_COUNT; i++) {
             bool is_auto = axis_selector(i) == 'A';
             if (!is_auto) rearm_needed[i] = false;
-            else if (!powered) rearm_needed[i] = true;
 
-            if (!ENCODER_ENABLED || !powered || !is_auto || rearm_needed[i]) {
+            if (!ENCODER_ENABLED || !is_auto || rearm_needed[i]) {
                 if (!is_auto || state[i] != AXIS_FAULT) state[i] = AXIS_DISABLED;
                 motor_set(i, 0);
                 continue;
@@ -669,7 +670,7 @@ int main(void)
                 status.is[i * 2] = motor_sense_read(i, 0);
                 status.is[i * 2 + 1] = motor_sense_read(i, 1);
             }
-            status.pw = powered;
+            status.en = enable;
             status.a = target_raw_read(0);
             status.b = target_raw_read(1);
             status.rx = frames - status_frame_count;
