@@ -30,7 +30,11 @@ flash: $(BUILD)/firmware.hex
 test:
 	python3 scripts/test_smc3.py -v
 
+# Ctrl-C to stop. ARGS=--changes prints S lines only when the state changes.
+monitor:
+	python3 scripts/monitor.py --port $(PORT) $(ARGS)
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all flash test clean
+.PHONY: all flash test monitor clean

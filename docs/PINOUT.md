@@ -12,7 +12,6 @@ Pull-up, active low: 0 = position selected.
 | D7  | hand1 | in, pull-up | Left axis in Hand |
 | D12 | auto2 | in, pull-up | Right axis in Auto |
 | D8  | hand2 | in, pull-up | Right axis in Hand |
-| D11 | enable | in, pull-up | Motor driver power present; the e-stop cuts it |
 
 ## Motor drivers (BTS7960)
 
@@ -21,6 +20,7 @@ TODO: confirm this reading and which of a/b is RPWM.
 
 | Pin | Name | Dir | Notes |
 |-----|------|-----|-------|
+| D11 | en   | out | BTS7960 enable (R_EN/L_EN), both drivers. High = enabled |
 | D6  | ma1  | out | Motor 1 (left), PWM a (Timer0, OC0A) |
 | D9  | mb1  | out | Motor 1 (left), PWM b (Timer1, OC1A) |
 | D5  | ma2  | out | Motor 2 (right), PWM a (Timer0, OC0B) |
