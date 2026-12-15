@@ -31,6 +31,18 @@
 // Status lines per second.
 #define STATUS_HZ 10
 
+// ---- Status LED (D13) ----
+
+// Fault: 1 pulse = axis 0, 2 = axis 1, 3 = both, then a pause.
+#define LED_FAULT_PULSE_MS 150
+#define LED_FAULT_PAUSE_MS 1000
+// Serial timeout, axis returning to center.
+#define LED_RETURN_PERIOD_MS 250
+#define LED_HOMING_PERIOD_MS 1000
+// Disabled: short blink, shows the firmware is alive.
+#define LED_IDLE_PERIOD_MS 2000
+#define LED_IDLE_ON_MS 50
+
 // ---- Control loop ----
 
 #define CONTROL_HZ 1000L

@@ -427,6 +427,71 @@ static void watchdog_init(void)
     WDTCSR = _BV(WDIE) | _BV(WDE) | _BV(WDP1); // 64 ms
 }
 
+// ---- Status LED ----
+
+// Highest priority first; the worst axis decides. Running = steady on.
+typedef enum {
+    LED_FAULT,
+    LED_RETURNING,
+    LED_HOMING,
+    LED_RUNNING,
+    LED_IDLE,
+} LedMode;
+
+#define MS_TO_TICKS(ms) ((uint16_t)((ms) * CONTROL_HZ / 1000))
+
+static void led_init(void)
+{
+    LED_PORT &= ~_BV(LED_BIT);
+    LED_DDR |= _BV(LED_BIT);
+}
+
+// Call once per tick. A change of mode (or of the fault pulse count)
+// restarts the pattern from its beginning.
+static void led_update(LedMode mode, uint8_t fault_pulses)
+{
+    static LedMode last_mode = LED_IDLE;
+    static uint8_t last_pulses;
+    static uint16_t t;
+
+    if (mode != last_mode || fault_pulses != last_pulses) {
+        last_mode = mode;
+        last_pulses = fault_pulses;
+        t = 0;
+    }
+
+    const uint16_t pulse = MS_TO_TICKS(LED_FAULT_PULSE_MS);
+    uint16_t period;
+    bool on;
+    switch (mode) {
+    case LED_FAULT:
+        period = fault_pulses * 2 * pulse + MS_TO_TICKS(LED_FAULT_PAUSE_MS);
+        on = t < fault_pulses * 2 * pulse && (t / pulse) % 2 == 0;
+        break;
+    case LED_RETURNING:
+        period = MS_TO_TICKS(LED_RETURN_PERIOD_MS);
+        on = t < period / 2;
+        break;
+    case LED_HOMING:
+        period = MS_TO_TICKS(LED_HOMING_PERIOD_MS);
+        on = t < period / 2;
+        break;
+    case LED_RUNNING:
+        period = 1;
+        on = true;
+        break;
+    default:
+        period = MS_TO_TICKS(LED_IDLE_PERIOD_MS);
+        on = t < MS_TO_TICKS(LED_IDLE_ON_MS);
+        break;
+    }
+
+    if (++t >= period) t = 0;
+
+    if (on) LED_PORT |= _BV(LED_BIT);
+    else LED_PORT &= ~_BV(LED_BIT);
+}
+
 // ---- Main ----
 
 typedef enum {
@@ -454,6 +519,7 @@ int main(void)
     uart_init();
     tick_init();
     panel_init();
+    led_init();
 
     watchdog_init();
     sei();
@@ -573,6 +639,20 @@ int main(void)
                 break;
             }
         }
+
+        uint8_t fault_pulses = 0;
+        bool any_homing = false, any_running = false;
+        for (uint8_t i = 0; i < AXIS_COUNT; i++) {
+            if (state[i] == AXIS_FAULT) fault_pulses |= 1 << i; // 1, 2 or 3
+            if (state[i] == AXIS_HOMING) any_homing = true;
+            if (state[i] == AXIS_RUNNING) any_running = true;
+        }
+        led_update(fault_pulses ? LED_FAULT
+                   : any_running && timed_out ? LED_RETURNING
+                   : any_homing ? LED_HOMING
+                   : any_running ? LED_RUNNING
+                   : LED_IDLE,
+                   fault_pulses);
 
         // A line still being built (should not happen at STATUS_HZ) just
         // delays this snapshot to the next tick.
