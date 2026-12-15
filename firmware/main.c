@@ -10,6 +10,7 @@
 #include "smc3.h"
 
 _Static_assert(F_CPU / 64 / CONTROL_HZ - 1 <= 255, "CONTROL_HZ too low for Timer2 /64");
+_Static_assert(TARGET_RETURN_STEP >= 1, "TARGET_RETURN_SPEED_DEG_S rounds to 0 per tick");
 
 // ---- Encoders ----
 
@@ -100,6 +101,20 @@ static int32_t raw_to_counts(uint16_t raw)
     return (int32_t)((int64_t)raw * 2 * AXIS_HALF_TRAVEL_COUNTS / TARGET_RAW_MAX)
         - AXIS_HALF_TRAVEL_COUNTS;
 }
+
+// ---- Target speed limit ----
+
+// Moves *cmd toward goal by at most step. Both in 1/256 counts.
+static void slew_toward(int32_t *cmd, int32_t goal, int32_t step)
+{
+    int32_t d = goal - *cmd;
+    if (d > step) d = step;
+    if (d < -step) d = -step;
+    *cmd += d;
+}
+
+#define TO_FRAC(counts) ((int32_t)(counts) * (1L << TARGET_FRAC_BITS))
+#define FROM_FRAC(frac) ((frac) / (1L << TARGET_FRAC_BITS))
 
 // ---- Control tick (Timer2, CONTROL_HZ) ----
 
@@ -223,6 +238,9 @@ int main(void)
     // selector leaves Auto and comes back, so releasing the e-stop or
     // powering up in Auto never starts motion by itself.
     bool rearm_needed[AXIS_COUNT] = {true, true};
+    // Speed-limited target the PID follows, 1/256 counts. Starts at the
+    // current position whenever the axis starts running.
+    int32_t target_cmd[AXIS_COUNT];
     uint16_t frame_age_ticks = 0;
     Pid pid[AXIS_COUNT];
 
@@ -238,9 +256,7 @@ int main(void)
             frame_age_ticks++;
         }
 
-        if (frame_age_ticks > SERIAL_TIMEOUT_MS * CONTROL_HZ / 1000) {
-            // TODO: ramp slowly to center instead of holding the last target (issue #12).
-        }
+        bool timed_out = frame_age_ticks > SERIAL_TIMEOUT_MS * CONTROL_HZ / 1000;
 
         bool powered = driver_powered();
 
@@ -258,7 +274,9 @@ int main(void)
             switch (state[i]) {
             case AXIS_DISABLED:
                 if (homed[i]) {
-                    pid_reset(&pid[i], encoder_read(i));
+                    int32_t pos = encoder_read(i);
+                    pid_reset(&pid[i], pos);
+                    target_cmd[i] = TO_FRAC(pos);
                     state[i] = AXIS_RUNNING;
                 } else {
                     state[i] = AXIS_HOMING;
@@ -272,13 +290,19 @@ int main(void)
                 encoder_zero(i);
                 homed[i] = true;
                 pid_reset(&pid[i], 0);
+                target_cmd[i] = 0;
                 state[i] = AXIS_RUNNING;
                 break;
 
             case AXIS_RUNNING: {
                 int32_t pos = encoder_read(i);
-                int32_t target = raw_to_counts(target_raw_read(i));
-                int32_t error = target - pos;
+                if (timed_out) {
+                    slew_toward(&target_cmd[i], 0, TARGET_RETURN_STEP);
+                } else {
+                    int32_t goal = raw_to_counts(target_raw_read(i));
+                    slew_toward(&target_cmd[i], TO_FRAC(goal), TARGET_MAX_STEP);
+                }
+                int32_t error = FROM_FRAC(target_cmd[i]) - pos;
 
                 bool overtravel = pos > AXIS_HALF_TRAVEL_COUNTS + OVERTRAVEL_FAULT_COUNTS
                     || pos < -AXIS_HALF_TRAVEL_COUNTS - OVERTRAVEL_FAULT_COUNTS;

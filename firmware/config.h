@@ -2,6 +2,7 @@
 #define CONFIG_H
 
 #include <avr/io.h>
+#include <stdint.h>
 
 // All values below are placeholders until the real rig is assembled.
 
@@ -47,6 +48,28 @@
 
 #define AXIS_HALF_TRAVEL_COUNTS \
     (ENCODER_COUNTS_PER_REV * GEAR_RATIO * AXIS_HALF_RANGE_DEG / 360L)
+
+// ---- Target speed limit ----
+
+// The commanded target moves toward Mover's target at most this fast, so
+// entering Auto or a jump in the stream never steps the motor.
+// TODO: set just above the rig's real top speed once it can be measured.
+#define TARGET_MAX_SPEED_DEG_S 200L
+
+// No frame for SERIAL_TIMEOUT_MS -> the target returns to center this fast.
+#define TARGET_RETURN_SPEED_DEG_S 5L
+
+// The commanded target is kept in 1/256 counts, so slow speeds still move
+// on every tick.
+#define TARGET_FRAC_BITS 8
+
+// 64 bit: the product overflows 32 bit with a high-resolution encoder.
+#define DEG_S_TO_STEP(deg_s) \
+    ((int32_t)((deg_s) * 1LL * ENCODER_COUNTS_PER_REV * GEAR_RATIO \
+               * (1L << TARGET_FRAC_BITS) / 360L / CONTROL_HZ))
+
+#define TARGET_MAX_STEP    DEG_S_TO_STEP(TARGET_MAX_SPEED_DEG_S)
+#define TARGET_RETURN_STEP DEG_S_TO_STEP(TARGET_RETURN_SPEED_DEG_S)
 
 // Position beyond the travel range by this much -> fault.
 #define OVERTRAVEL_FAULT_COUNTS (AXIS_HALF_TRAVEL_COUNTS / 10)
