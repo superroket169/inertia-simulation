@@ -204,6 +204,39 @@ static bool driver_powered(void)
     return !(DRIVER_POWER_PIN & _BV(DRIVER_POWER_BIT));
 }
 
+// ---- Watchdog ----
+
+// Optiboot 4.4 clears MCUSR and drops its value before jumping to the app,
+// so MCUSR cannot tell a watchdog reset. Instead the watchdog runs in
+// interrupt + reset mode: the first timeout (64 ms) runs WDT_vect, which
+// cuts the motors and leaves a mark in .noinit RAM; the next one resets.
+// RAM survives that reset, so the mark is still there at boot. If the hang
+// had interrupts disabled, WDT_vect never runs and the reset has no mark.
+#define WDT_MARK 0x57A11ED5UL
+
+static uint32_t wdt_mark __attribute__((section(".noinit")));
+
+// True when the previous run ended in a watchdog reset.
+// TODO: report it over TX (issue #10).
+static bool boot_after_wdt;
+
+ISR(WDT_vect)
+{
+    motor_off_all();
+    wdt_mark = WDT_MARK;
+}
+
+// Must run with interrupts disabled: WDCE opens a 4 cycle window.
+static void watchdog_init(void)
+{
+    boot_after_wdt = wdt_mark == WDT_MARK;
+    wdt_mark = 0;
+
+    wdt_reset();
+    WDTCSR = _BV(WDCE) | _BV(WDE);
+    WDTCSR = _BV(WDIE) | _BV(WDE) | _BV(WDP1); // 64 ms
+}
+
 // ---- Main ----
 
 typedef enum {
@@ -229,7 +262,7 @@ int main(void)
     tick_init();
     panel_init();
 
-    wdt_enable(WDTO_60MS);
+    watchdog_init();
     sei();
 
     AxisState state[AXIS_COUNT] = {AXIS_DISABLED, AXIS_DISABLED};
